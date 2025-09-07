@@ -34,29 +34,31 @@ const db = new sqlite3.Database('./chat.db', (err) => {
 
 // Initialize database tables
 function initializeDatabase() {
-  // Users table
-  db.run(`CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT UNIQUE NOT NULL,
-    email TEXT UNIQUE NOT NULL,
-    password TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  )`);
+  db.serialize(() => {
+    // Users table with unique username and email
+    db.run(`CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      email TEXT UNIQUE NOT NULL,
+      password TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
 
-  // Messages table
-  db.run(`CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    sender TEXT NOT NULL,
-    receiver TEXT NOT NULL,
-    content TEXT NOT NULL,
-    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-  )`);
+    // Messages table to store chat history
+    db.run(`CREATE TABLE IF NOT EXISTS messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sender TEXT NOT NULL,
+      receiver TEXT NOT NULL,
+      content TEXT NOT NULL,
+      timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+  });
 }
 
-// JWT Secret
+// JWT Secret Key - IMPORTANT: Change this in production
 const JWT_SECRET = 'your-secret-key-change-this-in-production';
 
-// Authentication Middleware
+// Authentication Middleware to protect routes
 const authenticateToken = (req, res, next) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
@@ -81,7 +83,7 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-// Register User
+// Register User endpoint
 app.post('/api/register', [
   body('username').isLength({ min: 3 }).withMessage('Username must be at least 3 characters'),
   body('email').isEmail().withMessage('Please enter a valid email'),
@@ -95,9 +97,9 @@ app.post('/api/register', [
 
     const { username, email, password } = req.body;
 
-    // Check if user already exists
     db.get('SELECT * FROM users WHERE username = ? OR email = ?', [username, email], async (err, row) => {
       if (err) {
+        console.error('Database error on registration:', err);
         return res.status(500).json({ error: 'Database error' });
       }
       
@@ -105,17 +107,15 @@ app.post('/api/register', [
         return res.status(400).json({ error: 'User with this email or username already exists' });
       }
 
-      // Hash password
       const hashedPassword = await bcrypt.hash(password, 10);
 
-      // Create new user
       db.run('INSERT INTO users (username, email, password) VALUES (?, ?, ?)', 
         [username, email, hashedPassword], function(err) {
         if (err) {
+          console.error('Error creating user:', err);
           return res.status(500).json({ error: 'Error creating user' });
         }
 
-        // Generate JWT token
         const token = jwt.sign({ username, email }, JWT_SECRET);
 
         res.status(201).json({
@@ -134,7 +134,7 @@ app.post('/api/register', [
   }
 });
 
-// Login User
+// Login User endpoint
 app.post('/api/login', [
   body('username').notEmpty().withMessage('Username is required'),
   body('password').notEmpty().withMessage('Password is required')
@@ -147,9 +147,9 @@ app.post('/api/login', [
 
     const { username, password } = req.body;
 
-    // Find user by username
     db.get('SELECT * FROM users WHERE username = ?', [username], async (err, user) => {
       if (err) {
+        console.error('Database error on login:', err);
         return res.status(500).json({ error: 'Database error' });
       }
       
@@ -157,13 +157,11 @@ app.post('/api/login', [
         return res.status(400).json({ error: 'Invalid credentials' });
       }
 
-      // Check password
       const isPasswordValid = await bcrypt.compare(password, user.password);
       if (!isPasswordValid) {
         return res.status(400).json({ error: 'Invalid credentials' });
       }
 
-      // Generate JWT token
       const token = jwt.sign({ username: user.username, email: user.email }, JWT_SECRET);
 
       res.json({
@@ -181,17 +179,19 @@ app.post('/api/login', [
   }
 });
 
-// Get all users (for chat list)
+// Get all users (for chat list) endpoint
 app.get('/api/users', authenticateToken, (req, res) => {
-  db.all('SELECT username FROM users', [], (err, rows) => {
+  const currentUsername = req.user.username;
+  db.all('SELECT username FROM users WHERE username != ?', [currentUsername], (err, rows) => {
     if (err) {
+      console.error('Database error fetching users:', err);
       return res.status(500).json({ error: 'Database error' });
     }
     res.json(rows);
   });
 });
 
-// Get chat history between two users
+// Get chat history between two users endpoint
 app.get('/api/messages/:receiver', authenticateToken, (req, res) => {
   const { receiver } = req.params;
   const sender = req.user.username;
@@ -201,6 +201,7 @@ app.get('/api/messages/:receiver', authenticateToken, (req, res) => {
           ORDER BY timestamp ASC`, 
     [sender, receiver, receiver, sender], (err, rows) => {
     if (err) {
+      console.error('Database error fetching messages:', err);
       return res.status(500).json({ error: 'Database error' });
     }
     res.json(rows);
@@ -218,61 +219,106 @@ io.on('connection', (socket) => {
     connectedUsers.set(socket.id, username);
     socket.username = username;
     console.log(`${username} joined the chat`);
+    io.emit('user list update', Array.from(connectedUsers.values()));
+  });
+
+  // Handle typing indicators
+  socket.on('typing', (data) => {
+    const { receiver } = data;
+    const sender = socket.username;
+    
+    if (!sender) return;
+    
+    const receiverSocketId = Array.from(connectedUsers.entries())
+      .find(([id, username]) => username === receiver)?.[0];
+    
+    if (receiverSocketId) {
+      io.to(receiverSocketId).emit('user typing', { sender });
+    }
+  });
+
+  socket.on('stop typing', (data) => {
+    const { receiver } = data;
+    const sender = socket.username;
+    
+    if (!sender) return;
+    
+    const receiverSocketId = Array.from(connectedUsers.entries())
+      .find(([id, username]) => username === receiver)?.[0];
+    
+    if (receiverSocketId) {
+      io.to(receiverSocketId).emit('user stop typing', { sender });
+    }
   });
 
   // Handle private messages
-  socket.on('private message', async (data) => {
-    try {
-      const { receiver, content } = data;
-      const sender = socket.username;
-
-      // Save message to database
-      db.run('INSERT INTO messages (sender, receiver, content) VALUES (?, ?, ?)', 
-        [sender, receiver, content], function(err) {
-        if (err) {
-          console.error('Error saving message:', err);
-          socket.emit('error', 'Failed to save message');
-          return;
-        }
-
-        // Find receiver's socket
-        const receiverSocketId = Array.from(connectedUsers.entries())
-          .find(([id, username]) => username === receiver)?.[0];
-
-        if (receiverSocketId) {
-          // Send to receiver if online
-          io.to(receiverSocketId).emit('private message', {
-            sender,
-            content,
-            timestamp: new Date()
-          });
-        }
-
-        // Send back to sender for confirmation
-        socket.emit('message sent', {
-          sender,
-          receiver,
-          content,
-          timestamp: new Date()
-        });
-      });
-    } catch (error) {
-      console.error('Message error:', error);
-      socket.emit('error', 'Failed to send message');
+  socket.on('private message', (data) => {
+    const { receiver, content } = data;
+    const sender = socket.username;
+    
+    if (!sender) {
+      socket.emit('error', 'User not authenticated');
+      return;
     }
+    
+    if (!content || !content.trim()) {
+      socket.emit('error', 'Message content cannot be empty');
+      return;
+    }
+    
+    db.run('INSERT INTO messages (sender, receiver, content) VALUES (?, ?, ?)', 
+      [sender, receiver, content.trim()], function(err) {
+      if (err) {
+        console.error('Error saving message:', err);
+        socket.emit('error', 'Failed to save message');
+        return;
+      }
+      
+      const message = {
+        id: this.lastID,
+        sender,
+        receiver,
+        content: content.trim(),
+        timestamp: new Date().toISOString()
+      };
+      
+      // Find receiver's socket if they are online
+      const receiverSocketId = Array.from(connectedUsers.entries())
+        .find(([id, username]) => username === receiver)?.[0];
+      
+      // Always emit to receiver if online (they will see it immediately)
+      if (receiverSocketId) {
+        io.to(receiverSocketId).emit('private message received', message);
+      }
+      
+      // Confirm message was saved to sender
+      socket.emit('message sent', message);
+    });
   });
 
   // Handle disconnection
   socket.on('disconnect', () => {
     if (socket.username) {
-      connectedUsers.delete(socket.id);
       console.log(`${socket.username} disconnected`);
+      connectedUsers.delete(socket.id);
+      io.emit('user list update', Array.from(connectedUsers.values()));
     }
   });
 });
 
-const PORT = process.env.PORT || 5000;
+const PORT = process.env.PORT || 3000;
+
 server.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
   console.log(`Open http://localhost:${PORT} in your browser`);
+}).on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.log(`Port ${PORT} is already in use. Trying port ${PORT + 1}...`);
+    server.listen(PORT + 1, () => {
+      console.log(`Server running on port ${PORT + 1}`);
+      console.log(`Open http://localhost:${PORT + 1} in your browser`);
+    });
+  } else {
+    console.error('Server error:', err);
+  }
 });
